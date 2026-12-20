@@ -38,7 +38,7 @@ const allowedOrigins = [
   ...String(process.env.FRONTEND_URL || '').split(','),
   'http://localhost:5173',
   'http://127.0.0.1:5173',
-  'http://elitescaninvoice.netlify.app'
+  'https://elitescaninvoice.netlify.app'
 ]
   .map(normalizeOrigin)
   .filter(Boolean);
