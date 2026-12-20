@@ -1,0 +1,310 @@
+// backend/controllers/invoiceShareController.js
+// Share an invoice on WhatsApp with ONE application link.
+//
+// 1. GET /api/invoices/:id/share-links              (login required)
+//      -> { view_sig, pdf_url, attachments }  (frontend builds the page link)
+// 2. GET /api/invoices/public/:id/:sig              (PUBLIC) invoice data for the customer page
+// 3. GET /api/invoices/share/:id/:fileId/:sig       (PUBLIC) opens the PDF / an attachment
+//      fileId = "pdf" or an attachment id,  add ?download=1 to force download
+//
+// .env:
+//   PUBLIC_API_URL=https://your-backend.com      (no trailing slash, no /api)
+//   SHARE_SECRET=any-long-random-string          (falls back to JWT_SECRET)
+
+const crypto = require('crypto');
+
+const Invoice = require('../models/Invoice');
+const InvoiceAttachment = require('../models/InvoiceAttachment');
+const supabase = require('../config/supabase');
+
+// Tenant model is optional (used only to show the company name / logo on the page)
+let Tenant = null;
+try {
+  Tenant = require('../models/Tenant');
+} catch (error) {
+  Tenant = null;
+}
+
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+const getBucket = () => process.env.SUPABASE_BUCKET_NAME || 'invoice-saas';
+
+const getSecret = () =>
+  process.env.SHARE_SECRET || process.env.JWT_SECRET || 'change-this-share-secret';
+
+const sign = (invoiceId, fileId) =>
+  crypto
+    .createHmac('sha256', getSecret())
+    .update(`${invoiceId}:${fileId}`)
+    .digest('hex')
+    .slice(0, 12);
+
+// uuid <-> 22 character id (keeps the WhatsApp link short)
+const toShortId = (uuid) =>
+  Buffer.from(String(uuid).replace(/-/g, ''), 'hex').toString('base64url');
+
+const expandId = (value = '') => {
+  const text = String(value);
+  if (text.length !== 22) return text;
+  const hex = Buffer.from(text, 'base64url').toString('hex');
+  if (hex.length !== 32) return text;
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+};
+
+const isValidSig = (invoiceId, fileId, sig = '') => {
+  const expected = Buffer.from(sign(invoiceId, fileId));
+  const received = Buffer.from(String(sig));
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+};
+
+const getBaseUrl = (req) =>
+  (process.env.PUBLIC_API_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+
+const buildFileLink = (req, invoiceId, fileId) =>
+  `${getBaseUrl(req)}/api/invoices/share/${invoiceId}/${fileId}/${sign(invoiceId, fileId)}`;
+
+const parseItems = (value) => {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+  return [];
+};
+
+const addressToText = (value) => {
+  if (!value) return '';
+  let obj = value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('{')) return trimmed;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (error) {
+      return trimmed;
+    }
+  }
+  if (typeof obj !== 'object' || obj === null) return String(obj);
+  return [obj.street, obj.city, obj.state, obj.zipCode || obj.zip_code, obj.country]
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(', ');
+};
+
+const toNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+// --------------------------------------------------
+// SHARE LINKS  ->  GET /api/invoices/:id/share-links
+// --------------------------------------------------
+
+exports.getInvoiceShareLinks = async (req, res) => {
+  try {
+    const { tenant_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: { id: req.params.id, tenant_id },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    const attachments = await InvoiceAttachment.findAll({
+      where: { invoice_id: invoice.id, tenant_id },
+      order: [['created_at', 'ASC']],
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        view_sig: sign(invoice.id, 'view'),
+        short_id: toShortId(invoice.id),
+        pdf_url: invoice.pdf_storage_path ? buildFileLink(req, invoice.id, 'pdf') : null,
+        attachments: attachments.map((file) => ({
+          id: file.id,
+          name: file.file_name,
+          mime_type: file.mime_type,
+          url: buildFileLink(req, invoice.id, file.id),
+        })),
+      },
+    });
+  } catch (error) {
+    console.error('Get share links error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to create share links',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// PUBLIC INVOICE DATA  ->  GET /api/invoices/public/:id/:sig
+// --------------------------------------------------
+
+exports.getPublicInvoice = async (req, res) => {
+  try {
+    const id = expandId(req.params.id);
+    const { sig } = req.params;
+
+    if (!isValidSig(id, 'view', sig)) {
+      return res.status(403).json({ success: false, message: 'Invalid invoice link' });
+    }
+
+    const invoice = await Invoice.findOne({ where: { id } });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    const data = invoice.toJSON();
+
+    let tenant = null;
+    if (Tenant) {
+      tenant = await Tenant.findOne({ where: { id: data.tenant_id } }).catch(() => null);
+    }
+    const t = tenant ? tenant.toJSON() : {};
+
+    const attachments = await InvoiceAttachment.findAll({
+      where: { invoice_id: invoice.id, tenant_id: data.tenant_id },
+      order: [['created_at', 'ASC']],
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        company: {
+          name: t.organization_name || data.upi_payee_name || '',
+          logo_url: t.logo_url || '',
+          email: t.email || '',
+          gst: t.gst_number || '',
+          location: [t.city || t.district, t.state].filter(Boolean).join(', '),
+        },
+        invoice: {
+          number: data.invoice_number,
+          type: data.type || 'sales',
+          status: data.status || 'draft',
+          issue_date: data.issue_date,
+          due_date: data.due_date,
+          paid_at: data.paid_at,
+          currency: data.currency || 'INR',
+          place_of_supply: data.place_of_supply || '',
+          notes: data.notes || '',
+          terms: data.terms || '',
+        },
+        customer: {
+          name: data.client_name || '',
+          email: data.client_email || '',
+          phone: data.client_phone || '',
+          address: addressToText(data.client_address),
+          gst: data.client_gst || '',
+        },
+        items: parseItems(data.items).map((item) => ({
+          name: item.name || item.description || '',
+          unit: item.unit || '',
+          quantity: toNumber(item.quantity ?? item.qty),
+          price: toNumber(item.price ?? item.rate),
+          discount: toNumber(item.discount),
+          total: toNumber(item.total ?? item.amount),
+        })),
+        totals: {
+          subtotal: toNumber(data.subtotal),
+          discount_amount: toNumber(data.discount_amount),
+          taxable_value: toNumber(data.taxable_value),
+          tax_rate: toNumber(data.tax_rate),
+          tax_amount: toNumber(data.tax_amount),
+          shipping_charge: toNumber(data.shipping_charge),
+          total: toNumber(data.total_amount ?? data.amount),
+        },
+        payment: {
+          upi_id: data.upi_id || '',
+          payee_name: data.upi_payee_name || t.organization_name || '',
+          description: data.upi_description || 'Invoice payment',
+        },
+        files: {
+          pdf_url: data.pdf_storage_path ? buildFileLink(req, invoice.id, 'pdf') : null,
+          attachments: attachments.map((file) => ({
+            id: file.id,
+            name: file.file_name,
+            mime_type: file.mime_type,
+            size: file.file_size,
+            url: buildFileLink(req, invoice.id, file.id),
+          })),
+        },
+      },
+    });
+  } catch (error) {
+    console.error('Public invoice error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to load this invoice',
+    });
+  }
+};
+
+// --------------------------------------------------
+// OPEN SHARED FILE  ->  GET /api/invoices/share/:id/:fileId/:sig   (PUBLIC)
+// --------------------------------------------------
+
+exports.openSharedInvoiceFile = async (req, res) => {
+  try {
+    const { id, fileId, sig } = req.params;
+
+    if (!isValidSig(id, fileId, sig)) {
+      return res.status(403).send('Invalid or expired link');
+    }
+
+    if (!supabase) {
+      return res.status(503).send('Storage is not configured');
+    }
+
+    let storagePath = null;
+    let downloadName = 'file';
+
+    if (fileId === 'pdf') {
+      const invoice = await Invoice.findOne({ where: { id } });
+      storagePath = invoice?.pdf_storage_path || null;
+      downloadName = `${invoice?.invoice_number || 'invoice'}.pdf`;
+    } else {
+      const attachment = await InvoiceAttachment.findOne({
+        where: { id: fileId, invoice_id: id },
+      });
+      storagePath = attachment?.storage_path || null;
+      downloadName = attachment?.file_name || 'attachment';
+    }
+
+    if (!storagePath) {
+      return res.status(404).send('File not found');
+    }
+
+    const options = req.query.download ? { download: downloadName } : undefined;
+
+    const { data, error } = await supabase.storage
+      .from(getBucket())
+      .createSignedUrl(storagePath, 120, options);
+
+    if (error || !data?.signedUrl) throw error || new Error('Could not create file link');
+
+    return res.redirect(302, data.signedUrl);
+  } catch (error) {
+    console.error('Open shared file error:', error);
+    return res.status(500).send('Unable to open this file');
+  }
+};
+
+module.exports = {
+  getInvoiceShareLinks: exports.getInvoiceShareLinks,
+  getPublicInvoice: exports.getPublicInvoice,
+  openSharedInvoiceFile: exports.openSharedInvoiceFile,
+};

@@ -1,3 +1,4 @@
+
 const { DataTypes } = require('sequelize');
 const sequelize = require('../config/database');
 
@@ -72,6 +73,19 @@ const Tenant = sequelize.define('Tenant', {
     allowNull: true,
     defaultValue: []
   },
+
+  // Business Modules
+  enabled_modules: {
+    type: DataTypes.JSON,
+    allowNull: false,
+    defaultValue: {
+      products: true,
+      services: true,
+      sales_invoice: true,
+      purchase_invoice: true
+    }
+  },
+
   business_slug: {
     type: DataTypes.STRING(255),
     allowNull: true

@@ -1,4 +1,3 @@
-// server.js
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -11,6 +10,7 @@ const { errorHandler, notFound } = require('./middleware/error');
 
 // Import models before routes
 require('./models');
+require('./models/Expense'); // makes sure the expenses table is registered for sync
 
 // Import routes
 const authRoutes = require('./routes/authRoutes');
@@ -18,6 +18,9 @@ const tenantRoutes = require('./routes/tenantRoutes');
 const invoiceRoutes = require('./routes/invoiceRoutes');
 const templateRoutes = require('./routes/templateRoutes');
 const itemRoutes = require('./routes/itemRoutes');
+const itemCategoryRoutes = require('./routes/itemCategoryRoutes');
+const profileRoutes = require('./routes/profileRoutes');
+const expenseRoutes = require('./routes/expenseRoutes'); // NEW
 
 const app = express();
 
@@ -25,6 +28,8 @@ const app = express();
 const corsOptions = {
   origin: process.env.FRONTEND_URL || 'http://localhost:5173',
   credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
   optionsSuccessStatus: 200
 };
 
@@ -38,24 +43,28 @@ app.use(morgan('dev'));
 // Serve static files from uploads directory
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-// Routes
+// API Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantRoutes);
 app.use('/api/invoices', invoiceRoutes);
+app.use('/api/expenses', expenseRoutes); // NEW
 app.use('/api/templates', templateRoutes);
 app.use('/api/items', itemRoutes);
+app.use('/api/item-categories', itemCategoryRoutes);
 app.use('/api/customers', require('./routes/customerRoutes'));
+app.use('/api/profile', profileRoutes);
+
 // Health check
 app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'OK', 
+  res.json({
+    status: 'OK',
     timestamp: new Date().toISOString(),
     database: process.env.DB_DIALECT || 'mysql',
     storage: process.env.DB_HOST || 'localhost'
   });
 });
 
-// Error handling
+// Error handling (must stay after all routes)
 app.use(notFound);
 app.use(errorHandler);
 
@@ -65,12 +74,14 @@ const PORT = process.env.PORT || 5000;
 const startServer = async () => {
   try {
     await sequelize.authenticate();
-    console.log(`✅ Database connected (${process.env.DB_DIALECT || 'mysql'})`);
-    
-    // ✅ FIX: Only sync models, DON'T use alter in development to avoid key limit issues
+
+    console.log(
+      `✅ Database connected (${process.env.DB_DIALECT || 'mysql'})`
+    );
+
+    // Sync models only in development
     if (process.env.NODE_ENV === 'development') {
       try {
-        // Use sync() without alter - only creates tables if they don't exist
         await sequelize.sync();
         console.log('✅ Models synced (no alter)');
       } catch (syncError) {
@@ -78,16 +89,23 @@ const startServer = async () => {
         console.log('✅ Server starting anyway - tables already exist');
       }
     }
-    
+
     app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
       console.log(`📍 http://localhost:${PORT}`);
-      console.log(`🔗 Frontend URL: ${process.env.FRONTEND_URL || 'http://localhost:5173'}`);
+      console.log(
+        `🔗 Frontend URL: ${
+          process.env.FRONTEND_URL || 'http://localhost:5173'
+        }`
+      );
     });
+
   } catch (error) {
     console.error('❌ Database connection error:', error.message);
-    // Don't exit - start server anyway if DB is already set up
+
+    // Start server even if database connection fails
     console.log('⚠️ Starting server without database sync...');
+
     app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT} (without DB sync)`);
     });

@@ -1,223 +1,46 @@
-// models/Item.js
+const { DataTypes } = require("sequelize");
+const sequelize = require("../config/database");
 
-const { DataTypes } = require('sequelize');
-const sequelize = require('../config/database');
-
-const Item = sequelize.define('Item', {
-  id: {
-    type: DataTypes.UUID,
-    defaultValue: DataTypes.UUIDV4,
-    primaryKey: true
+// Use this ONLY if your current models/Item.js is wrong
+// (e.g. it contains the ItemCategory code or tableName "item_categories").
+const Item = sequelize.define(
+  "Item",
+  {
+    id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
+    tenant_id: { type: DataTypes.UUID, allowNull: false },
+    type: { type: DataTypes.ENUM("goods", "service"), allowNull: false },
+    name: { type: DataTypes.STRING(255), allowNull: false },
+    sku: DataTypes.STRING(100),
+    service_code: DataTypes.STRING(100),
+    barcode: DataTypes.STRING(100),
+    category: DataTypes.STRING(100),
+    brand: DataTypes.STRING(100),
+    unit: DataTypes.STRING(50),
+    uqc: DataTypes.STRING(20),
+    selling_price: { type: DataTypes.DECIMAL(12, 2), defaultValue: 0 },
+    cost_price: { type: DataTypes.DECIMAL(12, 2), defaultValue: 0 },
+    mrp: DataTypes.DECIMAL(12, 2),
+    tax_rate: { type: DataTypes.DECIMAL(5, 2), defaultValue: 18 },
+    hsn_code: DataTypes.STRING(50),
+    sac_code: DataTypes.STRING(50),
+    stock: { type: DataTypes.INTEGER, defaultValue: 0 },
+    reorder_level: { type: DataTypes.INTEGER, defaultValue: 0 },
+    weight: DataTypes.STRING(50),
+    dimensions: DataTypes.STRING(100),
+    duration: DataTypes.STRING(100),
+    delivery_time: DataTypes.STRING(100),
+    requires_approval: { type: DataTypes.BOOLEAN, defaultValue: false },
+    description: DataTypes.TEXT,
+    status: { type: DataTypes.ENUM("active", "inactive"), defaultValue: "active" },
+    favorite: { type: DataTypes.BOOLEAN, defaultValue: false },
+    created_by: DataTypes.UUID,
+    updated_by: DataTypes.UUID,
   },
-
-  tenant_id: {
-    type: DataTypes.UUID,
-    allowNull: true
-  },
-
-  created_by: {
-    type: DataTypes.UUID,
-    allowNull: true
-  },
-
-  updated_by: {
-    type: DataTypes.UUID,
-    allowNull: true
-  },
-
-  type: {
-    type: DataTypes.ENUM('goods', 'service'),
-    allowNull: false,
-    defaultValue: 'goods'
-  },
-
-  name: {
-    type: DataTypes.STRING(255),
-    allowNull: false
-  },
-
-  description: {
-    type: DataTypes.TEXT,
-    allowNull: true
-  },
-
-  category: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  brand: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  sku: {
-    type: DataTypes.STRING(100),
-    allowNull: true,
-    unique: true
-  },
-
-  barcode: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  unit: {
-    type: DataTypes.STRING(50),
-    allowNull: true
-  },
-
-  uqc: {
-    type: DataTypes.STRING(10),
-    allowNull: true
-  },
-
-  weight: {
-    type: DataTypes.STRING(50),
-    allowNull: true
-  },
-
-  dimensions: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  service_code: {
-    type: DataTypes.STRING(100),
-    allowNull: true,
-    unique: true
-  },
-
-  sac_code: {
-    type: DataTypes.STRING(20),
-    allowNull: true
-  },
-
-  duration: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  delivery_time: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  requires_approval: {
-    type: DataTypes.BOOLEAN,
-    defaultValue: false
-  },
-
-  selling_price: {
-    type: DataTypes.DECIMAL(12, 2),
-    allowNull: false,
-    defaultValue: 0
-  },
-
-  cost_price: {
-    type: DataTypes.DECIMAL(12, 2),
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  mrp: {
-    type: DataTypes.DECIMAL(12, 2),
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  tax_rate: {
-    type: DataTypes.DECIMAL(5, 2),
-    allowNull: true,
-    defaultValue: 18
-  },
-
-  hsn_code: {
-    type: DataTypes.STRING(20),
-    allowNull: true
-  },
-
-  stock: {
-    type: DataTypes.INTEGER,
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  reorder_level: {
-    type: DataTypes.INTEGER,
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  rack_number: {
-    type: DataTypes.STRING(100),
-    allowNull: true
-  },
-
-  total_racks: {
-    type: DataTypes.INTEGER,
-    allowNull: true,
-    defaultValue: 1
-  },
-
-  products_per_rack: {
-    type: DataTypes.INTEGER,
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  rack_arrangement: {
-    type: DataTypes.ENUM(
-      'shelf',
-      'pallet',
-      'bin',
-      'drawer',
-      'stack',
-      'custom'
-    ),
-    allowNull: true,
-    defaultValue: 'shelf'
-  },
-
-  rack_location: {
-    type: DataTypes.STRING(255),
-    allowNull: true
-  },
-
-  total_capacity: {
-    type: DataTypes.INTEGER,
-    allowNull: true,
-    defaultValue: 0
-  },
-
-  status: {
-    type: DataTypes.ENUM(
-      'active',
-      'inactive',
-      'discontinued'
-    ),
-    allowNull: false,
-    defaultValue: 'active'
-  },
-
-  favorite: {
-    type: DataTypes.BOOLEAN,
-    defaultValue: false
+  {
+    tableName: "items",
+    timestamps: true,
+    underscored: true,
   }
-
-}, {
-  tableName: 'items',
-  timestamps: true,
-  underscored: true,
-
-  hooks: {
-    beforeSave: async (item) => {
-      if (item.total_racks && item.products_per_rack) {
-        item.total_capacity =
-          item.total_racks * item.products_per_rack;
-      }
-    }
-  }
-});
+);
 
 module.exports = Item;

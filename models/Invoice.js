@@ -1,8 +1,13 @@
-// models/Invoice.js
-
+// backend/models/Invoice.js
+// IMPORTANT: a model file must NOT require controllers or routes.
+// Only sequelize, DataTypes and (optionally) other models.
 const { DataTypes } = require('sequelize');
 const sequelize = require('../config/database');
 const Template = require('./Template');
+
+// Allowed invoice statuses (keep in sync with the dropdown in Invoices.jsx
+// and ALLOWED_STATUSES in invoiceController.js)
+const INVOICE_STATUSES = ['draft', 'pending', 'approved', 'paid', 'overdue', 'cancelled'];
 
 const Invoice = sequelize.define('Invoice', {
   id: {
@@ -15,6 +20,16 @@ const Invoice = sequelize.define('Invoice', {
     type: DataTypes.STRING(50),
     allowNull: false,
     unique: true
+  },
+
+  type: {
+    type: DataTypes.STRING(30),
+    defaultValue: 'sales'
+  },
+
+  customer_id: {
+    type: DataTypes.UUID,
+    allowNull: true
   },
 
   client_name: DataTypes.STRING(255),
@@ -105,15 +120,26 @@ const Invoice = sequelize.define('Invoice', {
     defaultValue: ''
   },
 
+  // Invoice status: draft | pending | approved | paid | overdue | cancelled
   status: {
     type: DataTypes.STRING(20),
-    defaultValue: 'draft'
+    allowNull: false,
+    defaultValue: 'draft',
+    validate: {
+      isIn: {
+        args: [INVOICE_STATUSES],
+        msg: `Status must be one of: ${INVOICE_STATUSES.join(', ')}`
+      }
+    }
   },
 
   due_date: DataTypes.DATE,
   issue_date: DataTypes.DATE,
+
+  // Set automatically by the controller when status becomes "paid"
   paid_at: DataTypes.DATE,
 
+  // Payment QR (UPI)
   upi_id: DataTypes.STRING(100),
 
   upi_payee_name: {
@@ -133,6 +159,23 @@ const Invoice = sequelize.define('Invoice', {
 
   template_id: DataTypes.UUID,
 
+  // Supabase PDF storage
+  pdf_storage_path: {
+    type: DataTypes.STRING(1000),
+    allowNull: true
+  },
+
+  pdf_url: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
+
+  pdf_version: {
+    type: DataTypes.INTEGER,
+    allowNull: false,
+    defaultValue: 0
+  },
+
   tenant_id: {
     type: DataTypes.UUID,
     allowNull: false
@@ -142,15 +185,13 @@ const Invoice = sequelize.define('Invoice', {
 
 }, {
   tableName: 'invoices',
-
   timestamps: true,
-
   createdAt: 'created_at',
   updatedAt: 'updated_at',
-
   underscored: true
 });
 
+// Template association
 Invoice.belongsTo(Template, {
   foreignKey: 'template_id',
   as: 'template'
@@ -160,5 +201,7 @@ Template.hasMany(Invoice, {
   foreignKey: 'template_id',
   as: 'invoices'
 });
+
+Invoice.STATUSES = INVOICE_STATUSES;
 
 module.exports = Invoice;

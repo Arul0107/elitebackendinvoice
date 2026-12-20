@@ -1,24 +1,40 @@
-// routes/itemRoutes.js
-
-const express = require('express');
+const express = require("express");
 const router = express.Router();
-const itemController = require('../controllers/itemController');
 
-// GET
-router.get('/', itemController.getAll);
-router.get('/stats', itemController.getStats);
-router.get('/categories', itemController.getCategories);
-router.get('/:id', itemController.getById);
+const { protect } = require("../middleware/auth");
+const itemController = require("../controllers/itemController");
 
-// POST
-router.post('/', itemController.create);
-router.post('/bulk-update', itemController.bulkUpdate);
+// Verify controller handlers before registering routes
+const requiredHandlers = [
+  "getAll",
+  "getStats",
+  "getById",
+  "create",
+  "bulkCreate",
+  "update",
+  "delete",
+  "updateStock",
+];
 
-// PUT
-router.put('/:id', itemController.update);
-router.put('/:id/stock', itemController.updateStock);
+requiredHandlers.forEach((handler) => {
+  if (typeof itemController[handler] !== "function") {
+    throw new Error(
+      `Item controller error: "${handler}" is not exported as a function`
+    );
+  }
+});
 
-// DELETE
-router.delete('/:id', itemController.delete);
+router.get("/", protect, itemController.getAll);
+router.get("/stats", protect, itemController.getStats);
+router.get("/:id", protect, itemController.getById);
+
+// Bulk route (keep it before any "/:id" write routes)
+router.post("/bulk", protect, itemController.bulkCreate);
+router.post("/", protect, itemController.create);
+
+router.put("/:id", protect, itemController.update);
+router.delete("/:id", protect, itemController.delete);
+
+router.patch("/:id/stock", protect, itemController.updateStock);
 
 module.exports = router;

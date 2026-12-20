@@ -1,113 +1,259 @@
-// controllers/invoiceController.js - Fixed: company details now come from Template join
-// Items handling supports BOTH cases:
-//   A) items stored as JSON column directly on Invoice (default assumption here)
-//   B) items stored in a separate InvoiceItem table (see commented include below)
+// backend/controllers/invoiceController.js
+// Supports:
+// 1. Get all invoices
+// 2. Get invoice by ID
+// 3. Create invoice
+// 4. Edit / Update invoice (status + UPI payment QR fields)
+// 5. Update status only
+// 6. Invoice edit history
+// 7. Upload generated PDF to Supabase Storage
+// 8. Invoice attachments (list, upload, download, delete)
+// 9. Delete invoice (also removes its attachments)
 
 const { Op } = require('sequelize');
+
 const Invoice = require('../models/Invoice');
 const Template = require('../models/Template');
-// const InvoiceItem = require('../models/InvoiceItem'); // uncomment if items is a separate table
+const InvoiceHistory = require('../models/InvoiceHistory');
+const InvoiceAttachment = require('../models/InvoiceAttachment');
+const supabase = require('../config/supabase');
 
-// ============ HELPER: merge company info from Template into the invoice payload ============
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+const ALLOWED_STATUSES = ['draft', 'pending', 'approved', 'paid', 'overdue', 'cancelled'];
+const UPI_ID_REGEX = /^[\w.\-]{2,}@[a-zA-Z]{2,}$/;
+const SIGNED_URL_SECONDS = 60 * 60; // attachments: fresh 1 hour URL on every GET
+
+const getBucket = () => process.env.SUPABASE_BUCKET_NAME || 'invoice-saas';
+
+const pick = (obj, ...keys) => {
+  for (const key of keys) {
+    if (obj?.[key] !== undefined && obj?.[key] !== null) {
+      return obj[key];
+    }
+  }
+  return undefined;
+};
+
+const num = (value, fallback = 0) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const asText = (value) =>
+  value && typeof value === 'object'
+    ? JSON.stringify(value)
+    : (value ?? '');
+
+// safe file name for storage paths and download headers
+const safeName = (name = 'file') =>
+  String(name)
+    .normalize('NFKD')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(-120) || 'file';
+
+// DB can return a JSON column as a string. Always give back an array.
+const parseItems = (value) => {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+  return [];
+};
+
+const normalizeBody = (body = {}) => {
+  const total = pick(body, 'total_amount', 'total', 'grandTotal');
+
+  const data = {
+    invoice_number: pick(body, 'invoice_number', 'invoiceNumber'),
+    type: pick(body, 'type', 'invoice_type'),
+    template_id: pick(body, 'template_id', 'templateId'),
+    customer_id: pick(body, 'customer_id', 'customerId', 'vendorId'),
+
+    client_name: pick(body, 'client_name', 'customerName', 'vendorName'),
+    client_email: pick(body, 'client_email', 'customerEmail'),
+    client_company: pick(body, 'client_company', 'customerCompany'),
+    client_address: pick(body, 'client_address', 'customerAddress'),
+    client_gst: pick(body, 'client_gst', 'gst', 'gstNumber'),
+    client_phone: pick(body, 'client_phone', 'customerPhone'),
+
+    items: body.items,
+
+    amount: pick(body, 'amount'),
+    subtotal: pick(body, 'subtotal'),
+    tax_rate: pick(body, 'tax_rate', 'taxRate'),
+    tax_amount: pick(body, 'tax_amount', 'taxAmount'),
+    discount: pick(body, 'discount'),
+    discount_amount: pick(body, 'discount_amount', 'discountAmount'),
+    taxable_value: pick(body, 'taxable_value', 'taxableValue'),
+    shipping_charge: pick(body, 'shipping_charge', 'shippingCharge'),
+    total_amount: total,
+    currency: pick(body, 'currency'),
+
+    place_of_supply: pick(body, 'place_of_supply', 'placeOfSupply'),
+    shipping_address: pick(body, 'shipping_address', 'shippingAddress'),
+    terms: pick(body, 'terms', 'termsAndConditions'),
+    notes: pick(body, 'notes'),
+    status: pick(body, 'status'),
+
+    due_date: pick(body, 'due_date', 'dueDate'),
+    issue_date: pick(body, 'issue_date', 'invoiceDate'),
+
+    upi_id: pick(body, 'upi_id', 'upiId'),
+    upi_payee_name: pick(body, 'upi_payee_name', 'upiPayeeName'),
+    upi_description: pick(body, 'upi_description', 'upiDescription'),
+  };
+
+  Object.keys(data).forEach((key) => {
+    if (data[key] === undefined) delete data[key];
+  });
+
+  return data;
+};
+
+// Returns an error message when status / UPI id are invalid, otherwise null.
+const validateStatusAndUpi = (body) => {
+  if (body.status !== undefined && !ALLOWED_STATUSES.includes(String(body.status).toLowerCase())) {
+    return `Invalid status. Allowed: ${ALLOWED_STATUSES.join(', ')}`;
+  }
+
+  if (body.upi_id !== undefined && body.upi_id !== null && String(body.upi_id).trim() !== '') {
+    if (!UPI_ID_REGEX.test(String(body.upi_id).trim())) {
+      return 'Invalid UPI ID format (example: name@bank)';
+    }
+  }
+
+  return null;
+};
+
 const attachTemplateData = (invoiceJson) => {
   const template = invoiceJson.template || {};
+  const total = invoiceJson.total_amount ?? invoiceJson.amount ?? 0;
 
   return {
     ...invoiceJson,
 
-    // ⭐ THIS is the main fix — company details were never on the invoice row,
-    // they live on the Template. Pull them in here so the frontend always
-    // gets company_name / company_details regardless of which screen renders it.
+    // always an array, even if the DB returned a JSON string
+    items: parseItems(invoiceJson.items),
+
     company_name: template.company_name || '',
     company_logo_url: template.company_logo_url || '',
     company_details: template.company_details || {},
-
-    // Styling so InvoicePreview.jsx renders with the right look immediately
     colors: template.colors || null,
     typography: template.typography || null,
     sections: template.sections || null,
     layout: template.layout || 'modern',
     invoice_title: template.invoice_title || 'INVOICE',
 
-    // keep the raw template object too, in case the frontend wants it directly
-    template: undefined // remove nested duplicate to keep payload clean
+    template: undefined,
+
+    type: invoiceJson.type || invoiceJson.invoice_type || 'sales',
+    invoiceNumber: invoiceJson.invoice_number,
+    customerId: invoiceJson.customer_id,
+    customerName: invoiceJson.client_name,
+    vendorName: invoiceJson.client_name,
+    customerEmail: invoiceJson.client_email,
+    customerPhone: invoiceJson.client_phone,
+    customerAddress: invoiceJson.client_address,
+    gst: invoiceJson.client_gst,
+    invoiceDate: invoiceJson.issue_date,
+    dueDate: invoiceJson.due_date,
+    placeOfSupply: invoiceJson.place_of_supply,
+    shippingAddress: invoiceJson.shipping_address,
+    taxRate: invoiceJson.tax_rate,
+    taxAmount: invoiceJson.tax_amount,
+    discountAmount: invoiceJson.discount_amount,
+    taxableValue: invoiceJson.taxable_value,
+    shippingCharge: invoiceJson.shipping_charge,
+    total,
+    status: invoiceJson.status || 'draft',
+
+    // payment QR (UPI) + paid date, camelCase aliases for the frontend
+    upiId: invoiceJson.upi_id || '',
+    upiPayeeName: invoiceJson.upi_payee_name || '',
+    upiDescription: invoiceJson.upi_description || '',
+    paidAt: invoiceJson.paid_at || null,
   };
 };
 
-// @desc    Get all invoices
-// @route   GET /api/invoices
-// @access  Private
+// Adds a fresh signed_url (for preview) to an attachment row
+const withAttachmentUrl = async (row) => {
+  const json = row.toJSON ? row.toJSON() : row;
+
+  const { data, error } = await supabase.storage
+    .from(getBucket())
+    .createSignedUrl(json.storage_path, SIGNED_URL_SECONDS);
+
+  if (error) console.error('Attachment signed URL error:', error.message);
+
+  return { ...json, signed_url: data?.signedUrl || null };
+};
+
+// --------------------------------------------------
+// GET ALL INVOICES
+// --------------------------------------------------
+
 exports.getInvoices = async (req, res) => {
   try {
     const { tenant_id } = req.user;
-
-    const {
-      page = 1,
-      limit = 10,
-      search,
-      status,
-      sortBy = 'created_at',
-      sortOrder = 'DESC'
-    } = req.query;
+    const { page = 1, limit = 100, search, status } = req.query;
 
     const offset = (page - 1) * limit;
     const where = { tenant_id };
 
-    if (status) {
-      where.status = status;
-    }
+    if (status) where.status = status;
 
     if (search) {
       where[Op.or] = [
         { invoice_number: { [Op.like]: `%${search}%` } },
         { client_name: { [Op.like]: `%${search}%` } },
-        { client_company: { [Op.like]: `%${search}%` } }
+        { client_company: { [Op.like]: `%${search}%` } },
       ];
     }
 
     const { count, rows } = await Invoice.findAndCountAll({
       where,
-
-      include: [
-        {
-          model: Template,
-          as: 'template'
-        }
-      ],
-
+      include: [{ model: Template, as: 'template' }],
       order: [['created_at', 'DESC']],
-
-      limit: parseInt(limit),
-      offset: parseInt(offset)
+      limit: parseInt(limit, 10),
+      offset: parseInt(offset, 10),
     });
 
-    const data = rows.map(invoice =>
+    const data = rows.map((invoice) =>
       attachTemplateData(invoice.toJSON())
     );
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       count: data.length,
       totalPages: Math.ceil(count / limit),
-      currentPage: parseInt(page),
-      limit: parseInt(limit),
-      data
+      currentPage: parseInt(page, 10),
+      limit: parseInt(limit, 10),
+      data,
     });
-
   } catch (error) {
     console.error('Get invoices error:', error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Failed to fetch invoices',
-      error: error.message
+      error: error.message,
     });
   }
 };
 
-// @desc    Get single invoice
-// @route   GET /api/invoices/:id
-// @access  Private
+// --------------------------------------------------
+// GET SINGLE INVOICE
+// --------------------------------------------------
+
 exports.getInvoiceById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -115,214 +261,815 @@ exports.getInvoiceById = async (req, res) => {
 
     const invoice = await Invoice.findOne({
       where: { id, tenant_id },
-      include: [
-        { model: Template, as: 'template' }
-        // { model: InvoiceItem, as: 'items' } // uncomment if items is a separate table
-      ]
+      include: [{ model: Template, as: 'template' }],
     });
 
     if (!invoice) {
       return res.status(404).json({
         success: false,
-        message: 'Invoice not found'
+        message: 'Invoice not found',
       });
     }
 
-    const data = attachTemplateData(invoice.toJSON());
-
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      data
+      data: attachTemplateData(invoice.toJSON()),
     });
   } catch (error) {
     console.error('Get invoice error:', error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: 'Failed to fetch invoice',
-      error: error.message
+      error: error.message,
     });
   }
 };
 
-// @desc    Create invoice
-// @route   POST /api/invoices
-// @access  Private
+// --------------------------------------------------
+// CREATE INVOICE
+// --------------------------------------------------
+
 exports.createInvoice = async (req, res) => {
   try {
     const { tenant_id, id: user_id } = req.user;
-    const {
-      invoice_number,
-      template_id,
-      client_name,
-      client_email,
-      client_company,
-      client_address,
-      client_gst,
-      client_phone,
-      items, // expect an array here from the frontend
-      amount,
-      subtotal,
-      tax_rate,
-      tax_amount,
-      discount,
-      discount_amount,
-      taxable_value,
-      shipping_charge,
-      total_amount,
-      currency,
-      place_of_supply,
-      shipping_address,
-      terms,
-      notes,
-      status,
-      due_date,
-      issue_date,
-      upi_id,
-      upi_payee_name,
-      upi_description
-    } = req.body;
+    const body = normalizeBody(req.body);
 
-    if (!invoice_number) {
-      return res.status(400).json({ success: false, message: 'Invoice number is required' });
+    if (!body.invoice_number) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invoice number is required',
+      });
     }
+
+    const validationError = validateStatusAndUpi(body);
+    if (validationError) {
+      return res.status(400).json({
+        success: false,
+        message: validationError,
+      });
+    }
+
+    const total = num(body.total_amount ?? body.amount);
+    const status = body.status ? String(body.status).toLowerCase() : 'draft';
 
     const invoiceData = {
       tenant_id,
       created_by: user_id,
-      invoice_number,
-      template_id: template_id || null,
-      client_name: client_name || '',
-      client_email: client_email || '',
-      client_company: client_company || '',
-      client_address: typeof client_address === 'object' ? JSON.stringify(client_address) : (client_address || ''),
-      client_gst: client_gst || '',
-      client_phone: client_phone || '',
-      items: Array.isArray(items) ? items : [], // ⭐ make sure items actually get saved
-      amount: amount || 0,
-      subtotal: subtotal || 0,
-      tax_rate: tax_rate ?? 18,
-      tax_amount: tax_amount || 0,
-      discount: discount || 0,
-      discount_amount: discount_amount || 0,
-      taxable_value: taxable_value || 0,
-      shipping_charge: shipping_charge || 0,
-      total_amount: total_amount || 0,
-      currency: currency || 'INR',
-      place_of_supply: place_of_supply || '',
-      shipping_address: typeof shipping_address === 'object' ? JSON.stringify(shipping_address) : (shipping_address || ''),
-      terms: terms || '',
-      notes: notes || '',
-      status: status || 'draft',
-      due_date: due_date || null,
-      issue_date: issue_date || new Date(),
-      upi_id: upi_id || null,
-      upi_payee_name: upi_payee_name || '',
-      upi_description: upi_description || 'Invoice payment'
+
+      invoice_number: body.invoice_number,
+      type: body.type || 'sales',
+      template_id: body.template_id || null,
+      customer_id: body.customer_id || null,
+
+      client_name: body.client_name || '',
+      client_email: body.client_email || '',
+      client_company: body.client_company || '',
+      client_address: asText(body.client_address),
+      client_gst: body.client_gst || '',
+      client_phone: body.client_phone || '',
+
+      items: parseItems(body.items),
+
+      amount: num(body.amount ?? total),
+      subtotal: num(body.subtotal),
+      tax_rate: num(body.tax_rate, 18),
+      tax_amount: num(body.tax_amount),
+      discount: num(body.discount),
+      discount_amount: num(body.discount_amount),
+      taxable_value: num(body.taxable_value),
+      shipping_charge: num(body.shipping_charge),
+      total_amount: total,
+      currency: body.currency || 'INR',
+
+      place_of_supply: body.place_of_supply || '',
+      shipping_address: asText(body.shipping_address),
+      terms: body.terms || '',
+      notes: body.notes || '',
+      status,
+      paid_at: status === 'paid' ? new Date() : null,
+
+      due_date: body.due_date || null,
+      issue_date: body.issue_date || new Date(),
+
+      upi_id: body.upi_id ? String(body.upi_id).trim() : null,
+      upi_payee_name: body.upi_payee_name || '',
+      upi_description: body.upi_description || 'Invoice payment',
     };
 
     const invoice = await Invoice.create(invoiceData);
 
-    // re-fetch with template included so the response matches getInvoiceById shape
-    const fullInvoice = await Invoice.findOne({
-      where: { id: invoice.id },
-      include: [{ model: Template, as: 'template' }]
+    await InvoiceHistory.create({
+      invoice_id: invoice.id,
+      tenant_id,
+      edited_by: user_id,
+      action: 'created',
+      description: 'Invoice created',
+      version: 1,
+      old_data: null,
+      new_data: invoice.toJSON(),
     });
 
-    res.status(201).json({
+    const fullInvoice = await Invoice.findOne({
+      where: { id: invoice.id },
+      include: [{ model: Template, as: 'template' }],
+    });
+
+    return res.status(201).json({
       success: true,
       message: 'Invoice created successfully',
-      data: attachTemplateData(fullInvoice.toJSON())
+      data: attachTemplateData(fullInvoice.toJSON()),
     });
   } catch (error) {
     console.error('Create invoice error:', error);
-    res.status(500).json({
+
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      return res.status(409).json({
+        success: false,
+        message: 'Invoice number already exists',
+      });
+    }
+
+    return res.status(500).json({
       success: false,
       message: 'Failed to create invoice',
-      error: error.message
+      error: error.message,
     });
   }
 };
 
-// @desc    Update invoice
-// @route   PUT /api/invoices/:id
-// @access  Private
+// --------------------------------------------------
+// UPDATE / EDIT INVOICE
+// --------------------------------------------------
+
 exports.updateInvoice = async (req, res) => {
   try {
     const { id } = req.params;
-    const { tenant_id } = req.user;
+    const { tenant_id, id: user_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: { id, tenant_id },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    const oldSnapshot = invoice.toJSON();
+    const body = normalizeBody(req.body);
+
+    const validationError = validateStatusAndUpi(body);
+    if (validationError) {
+      return res.status(400).json({
+        success: false,
+        message: validationError,
+      });
+    }
+
+    if (body.client_address !== undefined) {
+      body.client_address = asText(body.client_address);
+    }
+
+    if (body.shipping_address !== undefined) {
+      body.shipping_address = asText(body.shipping_address);
+    }
+
+    if (body.items !== undefined) {
+      if (typeof body.items === 'string') {
+        try {
+          body.items = JSON.parse(body.items);
+        } catch (error) {
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid invoice items format',
+          });
+        }
+      }
+      if (!Array.isArray(body.items)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid invoice items format',
+        });
+      }
+    }
+
+    // status handling: keep paid_at in sync with the status
+    if (body.status !== undefined) {
+      body.status = String(body.status).toLowerCase();
+      if (body.status === 'paid' && !invoice.paid_at) body.paid_at = new Date();
+      if (body.status !== 'paid') body.paid_at = null;
+    }
+
+    // UPI: store a trimmed id, empty string clears the QR
+    if (body.upi_id !== undefined) {
+      body.upi_id = String(body.upi_id || '').trim() || null;
+    }
+
+    // set + changed + save: Sequelize may not detect a JSON column change
+    invoice.set(body);
+    if (body.items !== undefined) invoice.changed('items', true);
+    await invoice.save();
+
+    const newSnapshot = invoice.toJSON();
+
+    // describe what changed so the history drawer is readable
+    const statusChanged = (oldSnapshot.status || 'draft') !== (newSnapshot.status || 'draft');
+    const otherFieldsEdited = Object.keys(body).some(
+      (key) => !['status', 'paid_at'].includes(key)
+    );
+
+    const changes = [];
+    if ((oldSnapshot.upi_id || '') !== (newSnapshot.upi_id || '')) {
+      changes.push('payment QR (UPI) updated');
+    }
+
+    // 1) dedicated status history entry (shown in the "Status History" list)
+    if (statusChanged) {
+      await InvoiceHistory.create({
+        invoice_id: invoice.id,
+        tenant_id,
+        edited_by: user_id,
+        action: 'status_changed',
+        description: `Status changed from ${oldSnapshot.status || 'draft'} to ${newSnapshot.status}`,
+        version: (Number(invoice.pdf_version) || 0) + 1,
+        old_data: { status: oldSnapshot.status || 'draft', paid_at: oldSnapshot.paid_at || null },
+        new_data: { status: newSnapshot.status, paid_at: newSnapshot.paid_at || null },
+      });
+    }
+
+    // 2) normal edit entry, only when something other than the status changed
+    if (otherFieldsEdited || !statusChanged) {
+      await InvoiceHistory.create({
+        invoice_id: invoice.id,
+        tenant_id,
+        edited_by: user_id,
+        action: 'updated',
+        description: changes.length
+          ? `Invoice edited: ${changes.join(', ')}`
+          : 'Invoice details edited',
+        version: (Number(invoice.pdf_version) || 0) + 1,
+        old_data: oldSnapshot,
+        new_data: newSnapshot,
+      });
+    }
+
+    const updatedInvoice = await Invoice.findOne({
+      where: { id, tenant_id },
+      include: [{ model: Template, as: 'template' }],
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Invoice updated successfully',
+      data: attachTemplateData(updatedInvoice.toJSON()),
+    });
+  } catch (error) {
+    console.error('Update invoice error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to update invoice',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// UPDATE STATUS ONLY  ->  PATCH /api/invoices/:id/status   body: { status }
+// --------------------------------------------------
+
+exports.updateInvoiceStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { tenant_id, id: user_id } = req.user;
+    const status = String(req.body?.status || '').toLowerCase().trim();
+
+    if (!ALLOWED_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status. Allowed: ${ALLOWED_STATUSES.join(', ')}`,
+      });
+    }
 
     const invoice = await Invoice.findOne({ where: { id, tenant_id } });
 
     if (!invoice) {
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
     }
 
-    const body = { ...req.body };
+    const previousStatus = invoice.status || 'draft';
+    const previousPaidAt = invoice.paid_at || null;
 
-    // normalize JSON-ish fields if sent as objects
-    if (body.client_address && typeof body.client_address === 'object') {
-      body.client_address = JSON.stringify(body.client_address);
-    }
-    if (body.shipping_address && typeof body.shipping_address === 'object') {
-      body.shipping_address = JSON.stringify(body.shipping_address);
-    }
-    if (body.items && !Array.isArray(body.items)) {
-      try { body.items = JSON.parse(body.items); } catch (e) { /* leave as-is */ }
+    if (previousStatus !== status) {
+      await invoice.update({
+        status,
+        paid_at: status === 'paid' ? (invoice.paid_at || new Date()) : null,
+      });
+
+      await InvoiceHistory.create({
+        invoice_id: invoice.id,
+        tenant_id,
+        edited_by: user_id,
+        action: 'status_changed',
+        description: `Status changed from ${previousStatus} to ${status}`,
+        version: (Number(invoice.pdf_version) || 0) + 1,
+        old_data: { status: previousStatus, paid_at: previousPaidAt },
+        new_data: { status, paid_at: invoice.paid_at || null },
+      });
     }
 
-    await invoice.update(body);
-
-    const updatedInvoice = await Invoice.findOne({
-      where: { id },
-      include: [{ model: Template, as: 'template' }]
+    const fresh = await Invoice.findOne({
+      where: { id, tenant_id },
+      include: [{ model: Template, as: 'template' }],
     });
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      message: 'Invoice updated successfully',
-      data: attachTemplateData(updatedInvoice.toJSON())
+      message: 'Invoice status updated',
+      data: attachTemplateData(fresh.toJSON()),
     });
   } catch (error) {
-    console.error('Update invoice error:', error);
-    res.status(500).json({
+    console.error('Update invoice status error:', error);
+
+    return res.status(500).json({
       success: false,
-      message: 'Failed to update invoice',
-      error: error.message
+      message: 'Failed to update invoice status',
+      error: error.message,
     });
   }
 };
 
-// @desc    Delete invoice
-// @route   DELETE /api/invoices/:id
-// @access  Private
+// --------------------------------------------------
+// GET INVOICE EDIT HISTORY
+// --------------------------------------------------
+
+exports.getInvoiceHistory = async (req, res) => {
+  try {
+    const { tenant_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: {
+        id: req.params.id,
+        tenant_id,
+      },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    const rows = await InvoiceHistory.findAll({
+      where: {
+        invoice_id: invoice.id,
+        tenant_id,
+      },
+      order: [['created_at', 'DESC']],
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: rows,
+    });
+  } catch (error) {
+    console.error('Invoice history error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch invoice history',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// UPLOAD GENERATED PDF TO SUPABASE STORAGE
+// --------------------------------------------------
+
+exports.uploadInvoicePdf = async (req, res) => {
+  try {
+    const { tenant_id, id: user_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: {
+        id: req.params.id,
+        tenant_id,
+      },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: 'PDF file is required',
+      });
+    }
+
+    if (!supabase) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase storage is not configured',
+      });
+    }
+
+    const bucket = getBucket();
+
+    const safeFolder = (invoice.client_name || 'Customer')
+      .normalize('NFKD')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80) || 'Customer';
+
+    const safeInvoice = String(
+      invoice.invoice_number || invoice.id
+    ).replace(/[^a-zA-Z0-9_-]+/g, '_');
+
+    const nextVersion = (Number(invoice.pdf_version) || 0) + 1;
+
+    const fileName =
+      `${safeInvoice}${nextVersion > 1 ? `-v${nextVersion}` : ''}.pdf`;
+
+    const storagePath =
+      `${tenant_id}/${safeFolder}/${safeInvoice}/${fileName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(bucket)
+      .upload(storagePath, req.file.buffer, {
+        contentType: 'application/pdf',
+        upsert: false,
+      });
+
+    if (uploadError) throw uploadError;
+
+    const { data: signedData, error: signedError } =
+      await supabase.storage
+        .from(bucket)
+        .createSignedUrl(storagePath, 60 * 60 * 24 * 365);
+
+    if (signedError) throw signedError;
+
+    await invoice.update({
+      pdf_storage_path: storagePath,
+      pdf_url: signedData?.signedUrl || null,
+      pdf_version: nextVersion,
+    });
+
+    await InvoiceHistory.create({
+      invoice_id: invoice.id,
+      tenant_id,
+      edited_by: user_id,
+      action: 'pdf_saved',
+      description: `PDF version ${nextVersion} saved to Supabase`,
+      version: nextVersion,
+      old_data: null,
+      new_data: null,
+      pdf_storage_path: storagePath,
+      pdf_url: signedData?.signedUrl || null,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Invoice PDF saved to Supabase',
+      data: {
+        pdf_storage_path: storagePath,
+        pdf_url: signedData?.signedUrl || null,
+        pdf_version: nextVersion,
+      },
+    });
+  } catch (error) {
+    console.error('Invoice PDF upload error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to save invoice PDF',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// ATTACHMENTS: LIST  ->  GET /api/invoices/:id/attachments
+// --------------------------------------------------
+
+exports.getInvoiceAttachments = async (req, res) => {
+  try {
+    const { tenant_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: { id: req.params.id, tenant_id },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    if (!supabase) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase storage is not configured',
+      });
+    }
+
+    const rows = await InvoiceAttachment.findAll({
+      where: { invoice_id: invoice.id, tenant_id },
+      order: [['created_at', 'DESC']],
+    });
+
+    const data = await Promise.all(rows.map(withAttachmentUrl));
+
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    console.error('Get attachments error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch attachments',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// ATTACHMENTS: UPLOAD  ->  POST /api/invoices/:id/attachments  (field: "files")
+// --------------------------------------------------
+
+exports.uploadInvoiceAttachments = async (req, res) => {
+  const uploadedPaths = [];
+
+  try {
+    const { tenant_id, id: user_id } = req.user;
+
+    const invoice = await Invoice.findOne({
+      where: { id: req.params.id, tenant_id },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    if (!supabase) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase storage is not configured',
+      });
+    }
+
+    const files = req.files || [];
+
+    if (!files.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'No files uploaded',
+      });
+    }
+
+    const created = [];
+
+    for (const file of files) {
+      const storagePath =
+        `${tenant_id}/attachments/${invoice.id}/` +
+        `${Date.now()}-${Math.round(Math.random() * 1e6)}-${safeName(file.originalname)}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from(getBucket())
+        .upload(storagePath, file.buffer, {
+          contentType: file.mimetype,
+          upsert: false,
+        });
+
+      if (uploadError) throw uploadError;
+      uploadedPaths.push(storagePath);
+
+      const row = await InvoiceAttachment.create({
+        invoice_id: invoice.id,
+        tenant_id,
+        uploaded_by: user_id,
+        file_name: file.originalname,
+        mime_type: file.mimetype,
+        file_size: file.size,
+        storage_path: storagePath,
+      });
+
+      created.push(await withAttachmentUrl(row));
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: 'Attachments uploaded successfully',
+      data: created,
+    });
+  } catch (error) {
+    console.error('Upload attachments error:', error);
+
+    // remove files already uploaded in this request
+    if (uploadedPaths.length && supabase) {
+      await supabase.storage
+        .from(getBucket())
+        .remove(uploadedPaths)
+        .catch(() => {});
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to upload attachments',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// ATTACHMENTS: DOWNLOAD  ->  GET /api/invoices/:id/attachments/:attachmentId/download
+// Streams the file through the API so the browser really downloads it.
+// --------------------------------------------------
+
+exports.downloadInvoiceAttachment = async (req, res) => {
+  try {
+    const { tenant_id } = req.user;
+    const { id, attachmentId } = req.params;
+
+    const attachment = await InvoiceAttachment.findOne({
+      where: { id: attachmentId, invoice_id: id, tenant_id },
+    });
+
+    if (!attachment) {
+      return res.status(404).json({
+        success: false,
+        message: 'Attachment not found',
+      });
+    }
+
+    if (!supabase) {
+      return res.status(503).json({
+        success: false,
+        message: 'Supabase storage is not configured',
+      });
+    }
+
+    const { data, error } = await supabase.storage
+      .from(getBucket())
+      .download(attachment.storage_path);
+
+    if (error || !data) throw error || new Error('File not found in storage');
+
+    const buffer = Buffer.from(await data.arrayBuffer());
+    const fileName = attachment.file_name || 'attachment';
+
+    res.setHeader('Content-Type', attachment.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+
+    return res.status(200).send(buffer);
+  } catch (error) {
+    console.error('Download attachment error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to download attachment',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// ATTACHMENTS: DELETE  ->  DELETE /api/invoices/:id/attachments/:attachmentId
+// --------------------------------------------------
+
+exports.deleteInvoiceAttachment = async (req, res) => {
+  try {
+    const { tenant_id } = req.user;
+    const { id, attachmentId } = req.params;
+
+    const attachment = await InvoiceAttachment.findOne({
+      where: { id: attachmentId, invoice_id: id, tenant_id },
+    });
+
+    if (!attachment) {
+      return res.status(404).json({
+        success: false,
+        message: 'Attachment not found',
+      });
+    }
+
+    if (supabase) {
+      const { error } = await supabase.storage
+        .from(getBucket())
+        .remove([attachment.storage_path]);
+
+      if (error) console.error('Storage remove failed:', error.message);
+    }
+
+    await attachment.destroy();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Attachment deleted successfully',
+    });
+  } catch (error) {
+    console.error('Delete attachment error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to delete attachment',
+      error: error.message,
+    });
+  }
+};
+
+// --------------------------------------------------
+// DELETE INVOICE (also removes its attachments)
+// --------------------------------------------------
+
 exports.deleteInvoice = async (req, res) => {
   try {
     const { id } = req.params;
     const { tenant_id } = req.user;
 
-    const invoice = await Invoice.findOne({ where: { id, tenant_id } });
+    const invoice = await Invoice.findOne({
+      where: { id, tenant_id },
+    });
 
     if (!invoice) {
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
+      return res.status(404).json({
+        success: false,
+        message: 'Invoice not found',
+      });
+    }
+
+    // remove attachment files + rows first
+    const attachments = await InvoiceAttachment.findAll({
+      where: { invoice_id: invoice.id, tenant_id },
+    });
+
+    if (attachments.length) {
+      if (supabase) {
+        const { error } = await supabase.storage
+          .from(getBucket())
+          .remove(attachments.map((item) => item.storage_path));
+
+        if (error) console.error('Attachment storage cleanup failed:', error.message);
+      }
+
+      await InvoiceAttachment.destroy({
+        where: { invoice_id: invoice.id, tenant_id },
+      });
     }
 
     await invoice.destroy();
 
-    res.status(200).json({ success: true, message: 'Invoice deleted successfully' });
+    return res.status(200).json({
+      success: true,
+      message: 'Invoice deleted successfully',
+    });
   } catch (error) {
     console.error('Delete invoice error:', error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       message: 'Failed to delete invoice',
-      error: error.message
+      error: error.message,
     });
   }
 };
+
+// --------------------------------------------------
+// EXPORT CONTROLLERS
+// --------------------------------------------------
 
 module.exports = {
   getInvoices: exports.getInvoices,
   getInvoiceById: exports.getInvoiceById,
   createInvoice: exports.createInvoice,
   updateInvoice: exports.updateInvoice,
-  deleteInvoice: exports.deleteInvoice
+  updateInvoiceStatus: exports.updateInvoiceStatus,
+  getInvoiceHistory: exports.getInvoiceHistory,
+  uploadInvoicePdf: exports.uploadInvoicePdf,
+  getInvoiceAttachments: exports.getInvoiceAttachments,
+  uploadInvoiceAttachments: exports.uploadInvoiceAttachments,
+  downloadInvoiceAttachment: exports.downloadInvoiceAttachment,
+  deleteInvoiceAttachment: exports.deleteInvoiceAttachment,
+  deleteInvoice: exports.deleteInvoice,
 };
