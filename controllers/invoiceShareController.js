@@ -1,17 +1,11 @@
 // backend/controllers/invoiceShareController.js
-// Share an invoice on WhatsApp with SHORT application links.
+// Share an invoice on WhatsApp with ONE application link.
 //
 // 1. GET /api/invoices/:id/share-links              (login required)
-//      -> { view_sig, short_id, pdf_url, attachments }
+//      -> { view_sig, pdf_url, attachments }  (frontend builds the page link)
 // 2. GET /api/invoices/public/:id/:sig              (PUBLIC) invoice data for the customer page
 // 3. GET /api/invoices/share/:id/:fileId/:sig       (PUBLIC) opens the PDF / an attachment
 //      fileId = "pdf" or an attachment id,  add ?download=1 to force download
-// 4. GET /p/:code                                   (PUBLIC) short PDF link, e.g. /p/aB3xK9qZ
-//
-// The files are streamed through this server (no redirect), so the browser
-// address bar always keeps the short link and never shows the Supabase URL.
-//
-// DB:   ALTER TABLE invoices ADD COLUMN short_code VARCHAR(12) UNIQUE;
 //
 // .env:
 //   PUBLIC_API_URL=https://your-backend.com      (no trailing slash, no /api)
@@ -74,62 +68,18 @@ const buildFileLink = (req, invoiceId, fileId) =>
 const safeInvoiceName = (value) =>
   String(value || 'invoice').replace(/[^a-zA-Z0-9_-]+/g, '_');
 
-// --------------------------------------------------
-// SHORT CODE  (random 8 chars, created once per invoice, then reused)
-//   https://yourdomain.com/p/aB3xK9qZ
-// --------------------------------------------------
+// Very short PDF link: <invoice number>-<10 char signature>.pdf
+//   /api/invoices/p/INV-2026-0001-3fa9c2d41b.pdf
+// With SHORT_PDF_ROOT=true (and the one-line mount in server.js) it becomes
+//   /p/INV-2026-0001-3fa9c2d41b.pdf
+const SHORT_SIG_LENGTH = 10;
 
-const ensureShortCode = async (invoice) => {
-  if (invoice.short_code) return invoice.short_code;
+const shortSig = (invoiceId) => sign(invoiceId, 'pdf').slice(0, SHORT_SIG_LENGTH);
 
-  for (let i = 0; i < 5; i += 1) {
-    const code = crypto.randomBytes(6).toString('base64url').slice(0, 8);
-    try {
-      await invoice.update({ short_code: code });
-      return code;
-    } catch (error) {
-      if (error.name !== 'SequelizeUniqueConstraintError') throw error;
-    }
-  }
-
-  throw new Error('Could not create short code');
+const buildPdfLink = (req, invoice) => {
+  const prefix = process.env.SHORT_PDF_ROOT === 'true' ? '/p' : '/api/invoices/p';
+  return `${getBaseUrl(req)}${prefix}/${encodeURIComponent(invoice.invoice_number)}-${shortSig(invoice.id)}.pdf`;
 };
-
-const buildPdfLink = async (req, invoice) => {
-  const code = await ensureShortCode(invoice);
-  return `${getBaseUrl(req)}/p/${code}`;
-};
-
-// --------------------------------------------------
-// STREAM A FILE FROM SUPABASE (no redirect -> address bar keeps our short URL)
-// --------------------------------------------------
-
-const streamStorageFile = async (req, res, { storagePath, fileName, mimeType }) => {
-  const { data, error } = await supabase.storage.from(getBucket()).download(storagePath);
-
-  if (error || !data) throw error || new Error('File not found in storage');
-
-  const buffer = Buffer.from(await data.arrayBuffer());
-  const disposition = req.query.download ? 'attachment' : 'inline';
-  const asciiName = String(fileName).replace(/[^a-zA-Z0-9._-]+/g, '_');
-
-  res.setHeader('Content-Type', mimeType || 'application/octet-stream');
-  res.setHeader('Content-Length', buffer.length);
-  res.setHeader(
-    'Content-Disposition',
-    `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
-  );
-  res.setHeader('Cache-Control', 'private, max-age=300');
-
-  return res.status(200).send(buffer);
-};
-
-const streamInvoicePdf = (req, res, invoice) =>
-  streamStorageFile(req, res, {
-    storagePath: invoice.pdf_storage_path,
-    fileName: `${safeInvoiceName(invoice.invoice_number)}.pdf`,
-    mimeType: 'application/pdf',
-  });
 
 const parseItems = (value) => {
   if (Array.isArray(value)) return value;
@@ -194,7 +144,7 @@ exports.getInvoiceShareLinks = async (req, res) => {
       data: {
         view_sig: sign(invoice.id, 'view'),
         short_id: toShortId(invoice.id),
-        pdf_url: invoice.pdf_storage_path ? await buildPdfLink(req, invoice) : null,
+        pdf_url: invoice.pdf_storage_path ? buildPdfLink(req, invoice) : null,
         attachments: attachments.map((file) => ({
           id: file.id,
           name: file.file_name,
@@ -245,8 +195,6 @@ exports.getPublicInvoice = async (req, res) => {
       where: { invoice_id: invoice.id, tenant_id: data.tenant_id },
       order: [['created_at', 'ASC']],
     });
-
-    const pdfUrl = data.pdf_storage_path ? await buildPdfLink(req, invoice) : null;
 
     return res.status(200).json({
       success: true,
@@ -300,7 +248,7 @@ exports.getPublicInvoice = async (req, res) => {
           description: data.upi_description || 'Invoice payment',
         },
         files: {
-          pdf_url: pdfUrl,
+          pdf_url: data.pdf_storage_path ? buildPdfLink(req, invoice) : null,
           attachments: attachments.map((file) => ({
             id: file.id,
             name: file.file_name,
@@ -337,29 +285,34 @@ exports.openSharedInvoiceFile = async (req, res) => {
       return res.status(503).send('Storage is not configured');
     }
 
+    let storagePath = null;
+    let downloadName = 'file';
+
     if (fileId === 'pdf') {
       const invoice = await Invoice.findOne({ where: { id } });
-
-      if (!invoice?.pdf_storage_path) {
-        return res.status(404).send('File not found');
-      }
-
-      return await streamInvoicePdf(req, res, invoice);
+      storagePath = invoice?.pdf_storage_path || null;
+      downloadName = `${invoice?.invoice_number || 'invoice'}.pdf`;
+    } else {
+      const attachment = await InvoiceAttachment.findOne({
+        where: { id: fileId, invoice_id: id },
+      });
+      storagePath = attachment?.storage_path || null;
+      downloadName = attachment?.file_name || 'attachment';
     }
 
-    const attachment = await InvoiceAttachment.findOne({
-      where: { id: fileId, invoice_id: id },
-    });
-
-    if (!attachment?.storage_path) {
+    if (!storagePath) {
       return res.status(404).send('File not found');
     }
 
-    return await streamStorageFile(req, res, {
-      storagePath: attachment.storage_path,
-      fileName: attachment.file_name || 'attachment',
-      mimeType: attachment.mime_type,
-    });
+    const options = req.query.download ? { download: downloadName } : undefined;
+
+    const { data, error } = await supabase.storage
+      .from(getBucket())
+      .createSignedUrl(storagePath, 120, options);
+
+    if (error || !data?.signedUrl) throw error || new Error('Could not create file link');
+
+    return res.redirect(302, data.signedUrl);
   } catch (error) {
     console.error('Open shared file error:', error);
     return res.status(500).send('Unable to open this file');
@@ -368,7 +321,6 @@ exports.openSharedInvoiceFile = async (req, res) => {
 
 // --------------------------------------------------
 // OPEN INVOICE PDF  ->  GET /api/invoices/pdf/:code/:filename   (PUBLIC)
-// Older link format, still works.
 // code = 22 char invoice id + 12 char signature, filename = INV-2026-0001.pdf
 // --------------------------------------------------
 
@@ -392,7 +344,17 @@ exports.openInvoicePdfByCode = async (req, res) => {
       return res.status(404).send('PDF not found');
     }
 
-    return await streamInvoicePdf(req, res, invoice);
+    const options = req.query.download
+      ? { download: `${safeInvoiceName(invoice.invoice_number)}.pdf` }
+      : undefined;
+
+    const { data, error } = await supabase.storage
+      .from(getBucket())
+      .createSignedUrl(invoice.pdf_storage_path, 120, options);
+
+    if (error || !data?.signedUrl) throw error || new Error('Could not create file link');
+
+    return res.redirect(302, data.signedUrl);
   } catch (error) {
     console.error('Open invoice pdf error:', error);
     return res.status(500).send('Unable to open this PDF');
@@ -400,26 +362,47 @@ exports.openInvoicePdfByCode = async (req, res) => {
 };
 
 // --------------------------------------------------
-// OPEN SHORT PDF LINK  ->  GET /p/:code   (PUBLIC)
-// also works as GET /api/invoices/p/:file  (a trailing ".pdf" is ignored)
+// OPEN SHORT PDF LINK  ->  GET /api/invoices/p/:file   (PUBLIC)
+// :file = INV-2026-0001-3fa9c2d41b.pdf
 // --------------------------------------------------
 
 exports.openShortPdf = async (req, res) => {
   try {
-    const code = String(req.params.code || req.params.file || '')
-      .replace(/\.pdf$/i, '')
-      .trim();
+    const name = String(req.params.file || '').replace(/\.pdf$/i, '');
+    const cut = name.lastIndexOf('-');
 
-    if (!code || code.length > 12) return res.status(404).send('PDF not found');
-    if (!supabase) return res.status(503).send('Storage is not configured');
+    if (cut < 1) return res.status(404).send('PDF not found');
 
-    const invoice = await Invoice.findOne({ where: { short_code: code } });
+    const invoiceNumber = name.slice(0, cut);
+    const sig = name.slice(cut + 1);
+
+    const invoice = await Invoice.findOne({ where: { invoice_number: invoiceNumber } });
 
     if (!invoice?.pdf_storage_path) {
       return res.status(404).send('PDF not found');
     }
 
-    return await streamInvoicePdf(req, res, invoice);
+    const expected = Buffer.from(shortSig(invoice.id));
+    const received = Buffer.from(sig);
+    if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) {
+      return res.status(403).send('Invalid or expired link');
+    }
+
+    if (!supabase) {
+      return res.status(503).send('Storage is not configured');
+    }
+
+    const options = req.query.download
+      ? { download: `${safeInvoiceName(invoice.invoice_number)}.pdf` }
+      : undefined;
+
+    const { data, error } = await supabase.storage
+      .from(getBucket())
+      .createSignedUrl(invoice.pdf_storage_path, 120, options);
+
+    if (error || !data?.signedUrl) throw error || new Error('Could not create file link');
+
+    return res.redirect(302, data.signedUrl);
   } catch (error) {
     console.error('Open short pdf error:', error);
     return res.status(500).send('Unable to open this PDF');
