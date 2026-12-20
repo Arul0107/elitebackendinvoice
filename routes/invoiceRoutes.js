@@ -24,6 +24,8 @@ const {
   getInvoiceShareLinks,
   getPublicInvoice,
   openSharedInvoiceFile,
+  openInvoicePdfByCode,
+  openShortPdf,
 } = require('../controllers/invoiceShareController');
 
 // .env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_BUCKET_NAME,
@@ -70,6 +72,12 @@ const runUpload = (uploader) => (req, res, next) =>
 // PUBLIC ROUTE (no login) - link opened by the customer from WhatsApp.
 // Must stay ABOVE router.use(protect). It is protected by a signed link.
 // --------------------------------------------------
+
+// Shortest PDF link -> GET /api/invoices/p/INV-2026-0001-3fa9c2d41b.pdf
+router.get('/p/:file', openShortPdf);
+
+// Older PDF link (still works) -> GET /api/invoices/pdf/:code/INV-2026-0001.pdf
+router.get('/pdf/:code/:filename', openInvoicePdfByCode);
 
 // Invoice page data for the customer -> GET /api/invoices/public/:id/:sig
 router.get('/public/:id/:sig', getPublicInvoice);
