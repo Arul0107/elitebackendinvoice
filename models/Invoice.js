@@ -22,6 +22,14 @@ const Invoice = sequelize.define('Invoice', {
     unique: true
   },
 
+  // Short public link code, e.g. aB3xK9qZ  ->  https://yourdomain.com/p/aB3xK9qZ
+  // DB: ALTER TABLE invoices ADD COLUMN short_code VARCHAR(12) NULL UNIQUE;
+  short_code: {
+    type: DataTypes.STRING(12),
+    allowNull: true,
+    unique: true
+  },
+
   type: {
     type: DataTypes.STRING(30),
     defaultValue: 'sales'
@@ -165,6 +173,7 @@ const Invoice = sequelize.define('Invoice', {
     allowNull: true
   },
 
+  // Legacy long signed URL. No longer written; the app uses the short_code link.
   pdf_url: {
     type: DataTypes.TEXT,
     allowNull: true
