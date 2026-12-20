@@ -42,7 +42,7 @@ const allowedOrigins = [
 ]
   .map(normalizeOrigin)
   .filter(Boolean);
-
+/*  */
 const corsOptions = {
   origin: (origin, callback) => {
     // no origin = direct link in browser / WhatsApp / Postman -> allow
