@@ -20,21 +20,50 @@ const templateRoutes = require('./routes/templateRoutes');
 const itemRoutes = require('./routes/itemRoutes');
 const itemCategoryRoutes = require('./routes/itemCategoryRoutes');
 const profileRoutes = require('./routes/profileRoutes');
-const expenseRoutes = require('./routes/expenseRoutes'); // NEW
+const expenseRoutes = require('./routes/expenseRoutes');
+
+// Short PDF link controller (public, no login)
+const { openShortPdf } = require('./controllers/invoiceShareController');
 
 const app = express();
 
-// CORS configuration
+// --------------------------------------------------
+// CORS: allow several frontends (local + deployed)
+// FRONTEND_URL can hold many URLs separated by commas, e.g.
+//   FRONTEND_URL=https://billflowdemo.netlify.app,http://localhost:5173
+// --------------------------------------------------
+const normalizeOrigin = (value) => String(value || '').trim().replace(/\/+$/, '');
+
+const allowedOrigins = [
+  ...String(process.env.FRONTEND_URL || '').split(','),
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://elitescaninvoice.netlify.app'
+]
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
 const corsOptions = {
-  origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+  origin: (origin, callback) => {
+    // no origin = direct link in browser / WhatsApp / Postman -> allow
+    if (!origin) return callback(null, true);
+
+    if (allowedOrigins.includes(normalizeOrigin(origin))) {
+      return callback(null, true);
+    }
+
+    console.warn(`CORS blocked origin: ${origin}`);
+    return callback(null, false);
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['Content-Disposition'],
   optionsSuccessStatus: 200
 };
 
 // Middleware
-app.use(helmet());
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -43,11 +72,17 @@ app.use(morgan('dev'));
 // Serve static files from uploads directory
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
+// --------------------------------------------------
+// SHORT PDF LINK (public) -> https://yourdomain.com/p/a3f9c21b
+// Must stay above the notFound handler.
+// --------------------------------------------------
+app.get('/p/:code', openShortPdf);
+
 // API Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantRoutes);
 app.use('/api/invoices', invoiceRoutes);
-app.use('/api/expenses', expenseRoutes); // NEW
+app.use('/api/expenses', expenseRoutes);
 app.use('/api/templates', templateRoutes);
 app.use('/api/items', itemRoutes);
 app.use('/api/item-categories', itemCategoryRoutes);
@@ -93,11 +128,7 @@ const startServer = async () => {
     app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
       console.log(`📍 http://localhost:${PORT}`);
-      console.log(
-        `🔗 Frontend URL: ${
-          process.env.FRONTEND_URL || 'http://localhost:5173'
-        }`
-      );
+      console.log(`🔗 Allowed origins: ${allowedOrigins.join(', ')}`);
     });
 
   } catch (error) {
@@ -115,4 +146,3 @@ const startServer = async () => {
 startServer();
 
 module.exports = app;
-/*  */
