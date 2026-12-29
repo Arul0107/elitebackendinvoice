@@ -56,6 +56,25 @@ const Invoice = sequelize.define('Invoice', {
 
   client_phone: DataTypes.STRING(30),
 
+  // AGE + GENDER (patient / customer details)
+  // DB: ALTER TABLE invoices ADD COLUMN age INT NULL, ADD COLUMN gender VARCHAR(30) NULL;
+  age: {
+    type: DataTypes.INTEGER,
+    allowNull: true
+  },
+
+  gender: {
+    type: DataTypes.STRING(30),
+    allowNull: true
+  },
+
+  // REFERRING PHYSICIAN
+  // DB: ALTER TABLE invoices ADD COLUMN referring_physician VARCHAR(255) NULL;
+  referring_physician: {
+    type: DataTypes.STRING(255),
+    allowNull: true
+  },
+
   items: {
     type: DataTypes.JSON,
     defaultValue: []

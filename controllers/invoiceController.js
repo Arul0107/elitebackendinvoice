@@ -3,7 +3,7 @@
 // 1. Get all invoices
 // 2. Get invoice by ID
 // 3. Create invoice
-// 4. Edit / Update invoice (status + UPI payment QR fields)
+// 4. Edit / Update invoice (status + UPI payment QR fields + age/gender + referring physician)
 // 5. Update status only
 // 6. Invoice edit history
 // 7. Upload generated PDF to Supabase Storage
@@ -24,7 +24,7 @@ const supabase = require('../config/supabase');
 
 const ALLOWED_STATUSES = ['draft', 'pending', 'approved', 'paid', 'overdue', 'cancelled'];
 const UPI_ID_REGEX = /^[\w.\-]{2,}@[a-zA-Z]{2,}$/;
-const SIGNED_URL_SECONDS = 60 * 60; // attachments: fresh 1 hour URL on every GET
+const SIGNED_URL_SECONDS = 60 * 60;
 
 const getBucket = () => process.env.SUPABASE_BUCKET_NAME || 'invoice-saas';
 
@@ -47,7 +47,13 @@ const asText = (value) =>
     ? JSON.stringify(value)
     : (value ?? '');
 
-// safe file name for storage paths and download headers
+// Empty / whitespace-only string -> null, otherwise trimmed string
+const cleanText = (value) => {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  return text === '' ? null : text;
+};
+
 const safeName = (name = 'file') =>
   String(name)
     .normalize('NFKD')
@@ -55,7 +61,6 @@ const safeName = (name = 'file') =>
     .replace(/^_+|_+$/g, '')
     .slice(-120) || 'file';
 
-// DB can return a JSON column as a string. Always give back an array.
 const parseItems = (value) => {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
@@ -84,6 +89,13 @@ const normalizeBody = (body = {}) => {
     client_address: pick(body, 'client_address', 'customerAddress'),
     client_gst: pick(body, 'client_gst', 'gst', 'gstNumber'),
     client_phone: pick(body, 'client_phone', 'customerPhone'),
+
+    // AGE + GENDER (accept camelCase from frontend and snake_case from any other client)
+    age: pick(body, 'age', 'customerAge', 'client_age'),
+    gender: pick(body, 'gender', 'customerGender', 'client_gender'),
+
+    // REFERRING PHYSICIAN (camelCase from frontend, snake_case from any other client)
+    referring_physician: pick(body, 'referring_physician', 'referringPhysician'),
 
     items: body.items,
 
@@ -119,7 +131,6 @@ const normalizeBody = (body = {}) => {
   return data;
 };
 
-// Returns an error message when status / UPI id are invalid, otherwise null.
 const validateStatusAndUpi = (body) => {
   if (body.status !== undefined && !ALLOWED_STATUSES.includes(String(body.status).toLowerCase())) {
     return `Invalid status. Allowed: ${ALLOWED_STATUSES.join(', ')}`;
@@ -141,7 +152,6 @@ const attachTemplateData = (invoiceJson) => {
   return {
     ...invoiceJson,
 
-    // always an array, even if the DB returned a JSON string
     items: parseItems(invoiceJson.items),
 
     company_name: template.company_name || '',
@@ -164,6 +174,14 @@ const attachTemplateData = (invoiceJson) => {
     customerPhone: invoiceJson.client_phone,
     customerAddress: invoiceJson.client_address,
     gst: invoiceJson.client_gst,
+
+    // AGE + GENDER aliases for the frontend
+    age: invoiceJson.age ?? null,
+    gender: invoiceJson.gender ?? null,
+
+    // REFERRING PHYSICIAN alias for the frontend
+    referringPhysician: invoiceJson.referring_physician || '',
+
     invoiceDate: invoiceJson.issue_date,
     dueDate: invoiceJson.due_date,
     placeOfSupply: invoiceJson.place_of_supply,
@@ -176,7 +194,6 @@ const attachTemplateData = (invoiceJson) => {
     total,
     status: invoiceJson.status || 'draft',
 
-    // payment QR (UPI) + paid date, camelCase aliases for the frontend
     upiId: invoiceJson.upi_id || '',
     upiPayeeName: invoiceJson.upi_payee_name || '',
     upiDescription: invoiceJson.upi_description || '',
@@ -184,7 +201,6 @@ const attachTemplateData = (invoiceJson) => {
   };
 };
 
-// Adds a fresh signed_url (for preview) to an attachment row
 const withAttachmentUrl = async (row) => {
   const json = row.toJSON ? row.toJSON() : row;
 
@@ -216,6 +232,7 @@ exports.getInvoices = async (req, res) => {
         { invoice_number: { [Op.like]: `%${search}%` } },
         { client_name: { [Op.like]: `%${search}%` } },
         { client_company: { [Op.like]: `%${search}%` } },
+        { referring_physician: { [Op.like]: `%${search}%` } },
       ];
     }
 
@@ -328,6 +345,13 @@ exports.createInvoice = async (req, res) => {
       client_address: asText(body.client_address),
       client_gst: body.client_gst || '',
       client_phone: body.client_phone || '',
+
+      // AGE + GENDER
+      age: body.age !== undefined && body.age !== '' && body.age !== null ? Number(body.age) : null,
+      gender: body.gender || null,
+
+      // REFERRING PHYSICIAN
+      referring_physician: cleanText(body.referring_physician),
 
       items: parseItems(body.items),
 
@@ -456,26 +480,35 @@ exports.updateInvoice = async (req, res) => {
       }
     }
 
-    // status handling: keep paid_at in sync with the status
+    // normalize age + gender
+    if (body.age !== undefined) {
+      body.age = body.age === '' || body.age === null ? null : Number(body.age);
+    }
+    if (body.gender !== undefined) {
+      body.gender = body.gender || null;
+    }
+
+    // normalize referring physician (empty -> null)
+    if (body.referring_physician !== undefined) {
+      body.referring_physician = cleanText(body.referring_physician);
+    }
+
     if (body.status !== undefined) {
       body.status = String(body.status).toLowerCase();
       if (body.status === 'paid' && !invoice.paid_at) body.paid_at = new Date();
       if (body.status !== 'paid') body.paid_at = null;
     }
 
-    // UPI: store a trimmed id, empty string clears the QR
     if (body.upi_id !== undefined) {
       body.upi_id = String(body.upi_id || '').trim() || null;
     }
 
-    // set + changed + save: Sequelize may not detect a JSON column change
     invoice.set(body);
     if (body.items !== undefined) invoice.changed('items', true);
     await invoice.save();
 
     const newSnapshot = invoice.toJSON();
 
-    // describe what changed so the history drawer is readable
     const statusChanged = (oldSnapshot.status || 'draft') !== (newSnapshot.status || 'draft');
     const otherFieldsEdited = Object.keys(body).some(
       (key) => !['status', 'paid_at'].includes(key)
@@ -485,8 +518,16 @@ exports.updateInvoice = async (req, res) => {
     if ((oldSnapshot.upi_id || '') !== (newSnapshot.upi_id || '')) {
       changes.push('payment QR (UPI) updated');
     }
+    if ((oldSnapshot.age ?? null) !== (newSnapshot.age ?? null)) {
+      changes.push('age updated');
+    }
+    if ((oldSnapshot.gender ?? null) !== (newSnapshot.gender ?? null)) {
+      changes.push('gender updated');
+    }
+    if ((oldSnapshot.referring_physician || '') !== (newSnapshot.referring_physician || '')) {
+      changes.push('referring physician updated');
+    }
 
-    // 1) dedicated status history entry (shown in the "Status History" list)
     if (statusChanged) {
       await InvoiceHistory.create({
         invoice_id: invoice.id,
@@ -500,7 +541,6 @@ exports.updateInvoice = async (req, res) => {
       });
     }
 
-    // 2) normal edit entry, only when something other than the status changed
     if (otherFieldsEdited || !statusChanged) {
       await InvoiceHistory.create({
         invoice_id: invoice.id,
@@ -538,7 +578,7 @@ exports.updateInvoice = async (req, res) => {
 };
 
 // --------------------------------------------------
-// UPDATE STATUS ONLY  ->  PATCH /api/invoices/:id/status   body: { status }
+// UPDATE STATUS ONLY
 // --------------------------------------------------
 
 exports.updateInvoiceStatus = async (req, res) => {
@@ -654,6 +694,10 @@ exports.getInvoiceHistory = async (req, res) => {
 // UPLOAD GENERATED PDF TO SUPABASE STORAGE
 // --------------------------------------------------
 
+// --------------------------------------------------
+// UPLOAD GENERATED PDF TO SUPABASE STORAGE
+// --------------------------------------------------
+
 exports.uploadInvoicePdf = async (req, res) => {
   try {
     const { tenant_id, id: user_id } = req.user;
@@ -706,11 +750,12 @@ exports.uploadInvoicePdf = async (req, res) => {
     const storagePath =
       `${tenant_id}/${safeFolder}/${safeInvoice}/${fileName}`;
 
+    // ✅ FIX: upsert: true (already exists error varadhu; overwrite aagum)
     const { error: uploadError } = await supabase.storage
       .from(bucket)
       .upload(storagePath, req.file.buffer, {
         contentType: 'application/pdf',
-        upsert: false,
+        upsert: true,
       });
 
     if (uploadError) throw uploadError;
@@ -760,9 +805,8 @@ exports.uploadInvoicePdf = async (req, res) => {
     });
   }
 };
-
 // --------------------------------------------------
-// ATTACHMENTS: LIST  ->  GET /api/invoices/:id/attachments
+// ATTACHMENTS: LIST
 // --------------------------------------------------
 
 exports.getInvoiceAttachments = async (req, res) => {
@@ -807,7 +851,7 @@ exports.getInvoiceAttachments = async (req, res) => {
 };
 
 // --------------------------------------------------
-// ATTACHMENTS: UPLOAD  ->  POST /api/invoices/:id/attachments  (field: "files")
+// ATTACHMENTS: UPLOAD
 // --------------------------------------------------
 
 exports.uploadInvoiceAttachments = async (req, res) => {
@@ -881,7 +925,6 @@ exports.uploadInvoiceAttachments = async (req, res) => {
   } catch (error) {
     console.error('Upload attachments error:', error);
 
-    // remove files already uploaded in this request
     if (uploadedPaths.length && supabase) {
       await supabase.storage
         .from(getBucket())
@@ -898,8 +941,7 @@ exports.uploadInvoiceAttachments = async (req, res) => {
 };
 
 // --------------------------------------------------
-// ATTACHMENTS: DOWNLOAD  ->  GET /api/invoices/:id/attachments/:attachmentId/download
-// Streams the file through the API so the browser really downloads it.
+// ATTACHMENTS: DOWNLOAD
 // --------------------------------------------------
 
 exports.downloadInvoiceAttachment = async (req, res) => {
@@ -955,7 +997,7 @@ exports.downloadInvoiceAttachment = async (req, res) => {
 };
 
 // --------------------------------------------------
-// ATTACHMENTS: DELETE  ->  DELETE /api/invoices/:id/attachments/:attachmentId
+// ATTACHMENTS: DELETE
 // --------------------------------------------------
 
 exports.deleteInvoiceAttachment = async (req, res) => {
@@ -1000,7 +1042,7 @@ exports.deleteInvoiceAttachment = async (req, res) => {
 };
 
 // --------------------------------------------------
-// DELETE INVOICE (also removes its attachments)
+// DELETE INVOICE
 // --------------------------------------------------
 
 exports.deleteInvoice = async (req, res) => {
@@ -1019,7 +1061,6 @@ exports.deleteInvoice = async (req, res) => {
       });
     }
 
-    // remove attachment files + rows first
     const attachments = await InvoiceAttachment.findAll({
       where: { invoice_id: invoice.id, tenant_id },
     });

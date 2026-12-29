@@ -68,8 +68,8 @@ const cleanBody = (body) => {
   const data = mapFields(body);
   [...OBSOLETE_FIELDS, ...PROTECTED_FIELDS].forEach((f) => delete data[f]);
 
-  // DECIMAL / DATE columns must get null, not an empty string
-  ['credit_limit', 'last_contact_date', 'next_follow_up_date'].forEach((f) => {
+  // INTEGER / DECIMAL / DATE / gender columns must get null, not an empty string
+  ['age', 'gender', 'credit_limit', 'last_contact_date', 'next_follow_up_date'].forEach((f) => {
     if (data[f] === '') data[f] = null;
   });
 
